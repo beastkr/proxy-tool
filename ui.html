@@ -30,7 +30,7 @@
   .btn:disabled { opacity: .5; cursor: default; }
 
   main { display: grid; grid-template-columns: 1fr 320px; gap: 24px; padding: 24px; max-width: 1500px; margin: 0 auto; }
-  @media (max-width: 960px) { main { grid-template-columns: 1fr; } aside { position: static !important; } }
+  main > * { min-width: 0; }
 
   .empty { grid-column: 1 / -1; text-align: center; color: var(--muted); padding: 80px 20px; }
   .empty h2 { color: var(--text); font-size: 20px; margin: 0 0 8px; }
@@ -88,8 +88,9 @@
   .stat .v { font-size: 22px; font-weight: 700; }
   .stat .l { font-size: 12px; color: var(--muted); }
   .spec { font-size: 12px; color: var(--muted); margin-bottom: 14px; }
-  .actions { display: flex; gap: 8px; margin-bottom: 16px; }
-  .actions .primary { flex: 1; }
+  .actions { display: flex; gap: 8px; margin-bottom: 16px; flex-wrap: wrap; }
+  .actions .btn { flex: 1; }
+  .actions #resetBtn { flex: 0 0 auto; }
   .pages { overflow-y: auto; display: grid; grid-template-columns: 1fr 1fr; gap: 10px; padding-right: 4px; }
   .page { background: #f4f1ea; aspect-ratio: 210 / 297; border-radius: 3px; position: relative;
     padding: 4.7% 4.8%; display: grid; grid-template-columns: repeat(3, 1fr); grid-template-rows: repeat(3, 1fr);
@@ -105,7 +106,36 @@
     border-radius: 50%; animation: spin .7s linear infinite; vertical-align: -2px; margin-right: 6px; }
   @keyframes spin { to { transform: rotate(360deg); } }
   .toast { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); background: var(--panel-2);
-    border: 1px solid var(--line); padding: 10px 16px; border-radius: 8px; box-shadow: 0 6px 24px rgba(0,0,0,.4); }
+    border: 1px solid var(--line); padding: 10px 16px; border-radius: 8px; box-shadow: 0 6px 24px rgba(0,0,0,.4);
+    max-width: calc(100vw - 32px); }
+
+  /* Tablet and below: summary moves above the cards, page previews scroll sideways. */
+  @media (max-width: 960px) {
+    main { grid-template-columns: 1fr; gap: 20px; padding: 20px; }
+    aside { position: static; order: -1; max-height: none; }
+    .pages { grid-template-columns: none; grid-auto-flow: column; grid-auto-columns: 140px;
+      overflow-x: auto; overflow-y: hidden; padding-bottom: 26px; }
+  }
+  /* Phones */
+  @media (max-width: 640px) {
+    header.top { flex-wrap: wrap; gap: 10px; padding: 12px 14px; }
+    form.load { flex-basis: 100%; max-width: none; }
+    form.load input { min-width: 0; }
+    main { padding: 14px; gap: 16px; }
+    aside { padding: 14px; }
+    .deck-head h1 { font-size: 19px; }
+    .grid { grid-template-columns: repeat(auto-fill, minmax(118px, 1fr)); gap: 10px; }
+    .meta { padding: 6px 8px 2px; }
+    .qty { padding: 4px 8px 8px; }
+    .qty button { width: 34px; height: 34px; }
+    .sec-head { flex-wrap: wrap; row-gap: 6px; }
+    .empty { padding: 48px 12px; }
+    .pages { grid-auto-columns: 120px; }
+  }
+  @media (max-width: 360px) {
+    .grid { grid-template-columns: 1fr 1fr; }
+    .brand { font-size: 13px; }
+  }
 </style>
 </head>
 <body>
@@ -120,7 +150,7 @@
 <main id="app">
   <div class="empty">
     <h2>Print proxies from a Bushiroad Deck Log deck</h2>
-    Paste a deck code or link above. Cards are laid out 3 × 3 on A4 at 5.9 × 8.6 cm.
+    Paste a deck code or link above. Cards are laid out 3 × 3 on A4 at 5.9 × 8.6 cm, as PDF or Word.
   </div>
 </main>
 
@@ -217,7 +247,8 @@ function renderSummary() {
     <div class="spec">5.9 × 8.6 cm per card · 3 × 3 per page${rotated ? ` · ${rotated} landscape rotated` : ""}</div>
     <div class="actions">
       <button class="btn" id="resetBtn" title="Restore deck quantities">Reset</button>
-      <button class="btn primary" id="buildBtn" ${flat.length ? "" : "disabled"}>Download .docx</button>
+      <button class="btn primary" data-build="pdf" ${flat.length ? "" : "disabled"}>Download PDF</button>
+      <button class="btn" data-build="docx" ${flat.length ? "" : "disabled"}>Download .docx</button>
     </div>
     <div class="pages">${pagesHtml}</div>`;
 }
@@ -235,17 +266,20 @@ function updateCard(secId, i) {
   renderSummary();
 }
 
-async function build() {
-  const btn = $("#buildBtn");
-  btn.disabled = true; btn.innerHTML = '<span class="spinner"></span>Building…';
+async function build(format) {
+  const btns = [...document.querySelectorAll("[data-build]")];
+  const btn = btns.find(b => b.dataset.build === format);
+  const label = btn.textContent;
+  btns.forEach(b => b.disabled = true);
+  btn.innerHTML = '<span class="spinner"></span>Building…';
   try {
     const items = selected().map(s => ({ img: s.card.img, num: s.num }));
     const r = await fetch("/api/build", { method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ code: deck.code, title: deck.title, game_title_id: deck.game_title_id, items }) });
+      body: JSON.stringify({ format, code: deck.code, title: deck.title, game_title_id: deck.game_title_id, items }) });
     if (!r.ok) throw new Error((await r.json()).error || "Build failed");
     const blob = await r.blob();
     const cd = r.headers.get("Content-Disposition") || "";
-    const name = decodeURIComponent((cd.match(/filename\*=UTF-8''(.+)$/) || [])[1] || `${deck.code}.docx`);
+    const name = decodeURIComponent((cd.match(/filename\*=UTF-8''(.+)$/) || [])[1] || `${deck.code}.${format}`);
     const a = Object.assign(document.createElement("a"), { href: URL.createObjectURL(blob), download: name });
     document.body.appendChild(a); a.click(); a.remove();
     setTimeout(() => URL.revokeObjectURL(a.href), 5000);
@@ -253,7 +287,12 @@ async function build() {
   } catch (e) {
     toast(e.message);
   } finally {
-    const b = $("#buildBtn"); if (b) { b.disabled = false; b.textContent = "Download .docx"; }
+    // The summary may have re-rendered meanwhile; restore whatever buttons are there now.
+    const hasCards = selected().length > 0;
+    document.querySelectorAll("[data-build]").forEach(b => {
+      b.disabled = !hasCards;
+      if (b.dataset.build === format && b.querySelector(".spinner")) b.textContent = label;
+    });
   }
 }
 
@@ -277,7 +316,8 @@ document.addEventListener("click", e => {
     st.qty[i] = Math.max(0, Math.min(60, st.qty[i] + +qb.dataset.d));
     return updateCard(secId, i);
   }
-  if (e.target.closest("#buildBtn")) return build();
+  const bb = e.target.closest("[data-build]");
+  if (bb && !bb.disabled) return build(bb.dataset.build);
   if (e.target.closest("#resetBtn")) {
     deck.sections.forEach(s => { state[s.id] = { on: true, qty: s.cards.map(c => c.num) }; });
     return render();

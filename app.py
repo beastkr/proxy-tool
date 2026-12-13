@@ -21,6 +21,10 @@ import tool
 ROOT = Path(__file__).resolve().parent
 UI = ROOT / "ui.html"
 CACHE = ROOT / "card_images"
+MIME = {
+    "pdf": "application/pdf",
+    "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+}
 IMG_PATH = re.compile(r"^[A-Za-z0-9_\-]+(/[A-Za-z0-9_\-.]+)*$")
 
 
@@ -72,24 +76,26 @@ def deck_summary(code: str) -> dict:
     }
 
 
-def build(payload: dict) -> tuple[bytes, str]:
+def build(payload: dict) -> tuple[bytes, str, str]:
     base = base_for(payload.get("game_title_id"))
+    fmt = "pdf" if payload.get("format") == "pdf" else "docx"
     items = payload.get("items") or []
-    images = []
+    cards = []  # (raw image bytes, copies)
     for it in items:
-        n = int(it.get("num", 0))
-        if n <= 0:
-            continue
-        raw = tool.get_image(base, safe_img_path(it.get("img")), CACHE)
-        data = tool.portrait_png(raw).getvalue()
-        images.extend(io.BytesIO(data) for _ in range(min(n, 60)))
-    if not images:
+        n = min(int(it.get("num", 0)), 60)
+        if n > 0:
+            cards.append((tool.get_image(base, safe_img_path(it.get("img")), CACHE), n))
+    if not cards:
         raise ValueError("No cards selected.")
     title = str(payload.get("title") or payload.get("code") or "deck")
     out = io.BytesIO()
-    tool.build_docx(images, out, title)
+    if fmt == "pdf":
+        tool.build_pdf([raw for raw, n in cards for _ in range(n)], out, title)
+    else:
+        pngs = [(tool.portrait_png(raw).getvalue(), n) for raw, n in cards]
+        tool.build_docx([io.BytesIO(d) for d, n in pngs for _ in range(n)], out, title)
     safe = re.sub(r'[\\/:*?"<>|]+', "_", title)
-    return out.getvalue(), f"{payload.get('code', 'deck')}_{safe}.docx"
+    return out.getvalue(), f"{payload.get('code', 'deck')}_{safe}.{fmt}", MIME[fmt]
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -131,9 +137,8 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == "/api/deck":
                 return self._json(200, deck_summary(tool.deck_code(str(payload.get("deck", "")))))
             if self.path == "/api/build":
-                data, name = build(payload)
-                return self._send(200, data,
-                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                data, name, ctype = build(payload)
+                return self._send(200, data, ctype,
                     {"Content-Disposition": f"attachment; filename*=UTF-8''{quote(name)}"})
             self._json(404, {"error": "not found"})
         except Exception as e:

@@ -1,11 +1,12 @@
 """Download the card images of a Bushiroad Deck Log deck and lay them out in an
-A4 Word document: every copy of every card, each 5.9 cm x 8.6 cm, 3 x 3 per page.
+A4 Word document (or PDF): every copy of every card, each 5.9 cm x 8.6 cm, 3 x 3 per page.
 Landscape source images are rotated 90 degrees so they print in portrait.
 
 Usage:
     python tool.py 3VBY9
     python tool.py https://decklog-en.bushiroad.com/view/3VBY9 -o deck.docx
     python tool.py 3VBY9 --sections main,ride   # skip the G deck
+    python tool.py 3VBY9 --pdf                  # PDF instead of .docx
 
 Needs: pip install requests pillow python-docx
 """
@@ -140,10 +141,98 @@ def build_docx(images: list, out: Path, title: str):
     doc.save(out)
 
 
+def _pdf_jpeg(raw: bytes) -> tuple[bytes, int, int]:
+    """Portrait-orient an image and re-encode it as an RGB JPEG for the PDF."""
+    im = Image.open(io.BytesIO(raw))
+    if im.width > im.height:
+        im = im.rotate(90, expand=True)
+    if im.mode != "RGB":
+        bg = Image.new("RGB", im.size, "white")
+        im = im.convert("RGBA")
+        bg.paste(im, mask=im.getchannel("A"))
+        im = bg
+    out = io.BytesIO()
+    im.save(out, format="JPEG", quality=92)
+    return out.getvalue(), im.width, im.height
+
+
+def build_pdf(images: list, out, title: str):
+    """Write an A4 PDF with the same 3 x 3 layout as build_docx.
+
+    images: raw image bytes, one entry per printed copy. Copies that are the
+    same bytes object are embedded once and drawn several times.
+    """
+    pt = lambda emu: emu / 12700  # python-docx lengths are EMU; 1 pt = 12700 EMU
+    pw, ph, cw, ch = pt(PAGE_W), pt(PAGE_H), pt(CARD_W), pt(CARD_H)
+    left = (pw - cw * COLS) / 2
+    top = pt(MARGIN)
+    per_page = COLS * 3
+
+    objs = []  # body of object n is objs[n - 1]
+
+    def add(body: bytes) -> int:
+        objs.append(body)
+        return len(objs)
+
+    def stream(dict_part: str, data: bytes) -> bytes:
+        return (f"<< {dict_part} /Length {len(data)} >>\nstream\n".encode()
+                + data + b"\nendstream")
+
+    catalog = add(b"")  # filled in at the end
+    pages_obj = add(b"")
+    xobj = {}  # id(bytes) -> (name, obj number)
+    for raw in images:
+        if id(raw) not in xobj:
+            jpg, w, h = _pdf_jpeg(raw)
+            n = add(stream(f"/Type /XObject /Subtype /Image /Width {w} /Height {h} "
+                           "/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode", jpg))
+            xobj[id(raw)] = (f"Im{len(xobj)}", n)
+
+    kids = []
+    for start in range(0, len(images), per_page):
+        chunk = images[start:start + per_page]
+        ops, used = [], {}
+        for k, raw in enumerate(chunk):
+            name, n = xobj[id(raw)]
+            used[name] = n
+            x = left + (k % COLS) * cw
+            y = ph - top - (k // COLS + 1) * ch
+            ops.append(f"q {cw:.3f} 0 0 {ch:.3f} {x:.3f} {y:.3f} cm /{name} Do Q")
+        content = add(stream("", "\n".join(ops).encode()))
+        res = " ".join(f"/{nm} {n} 0 R" for nm, n in used.items())
+        kids.append(add(f"<< /Type /Page /Parent {pages_obj} 0 R /MediaBox [0 0 {pw:.2f} {ph:.2f}] "
+                        f"/Resources << /XObject << {res} >> >> /Contents {content} 0 R >>".encode()))
+
+    objs[catalog - 1] = f"<< /Type /Catalog /Pages {pages_obj} 0 R >>".encode()
+    objs[pages_obj - 1] = (f"<< /Type /Pages /Kids [{' '.join(f'{k} 0 R' for k in kids)}] "
+                           f"/Count {len(kids)} >>").encode()
+    safe_title = title.encode("utf-16-be").hex().upper()
+    info = add(f"<< /Title <FEFF{safe_title}> /Producer (decklog-proxy) >>".encode())
+
+    buf = io.BytesIO()
+    buf.write(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
+    offsets = []
+    for i, body in enumerate(objs, 1):
+        offsets.append(buf.tell())
+        buf.write(f"{i} 0 obj\n".encode() + body + b"\nendobj\n")
+    xref = buf.tell()
+    buf.write(f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n".encode())
+    for off in offsets:
+        buf.write(f"{off:010d} 00000 n \n".encode())
+    buf.write(f"trailer\n<< /Size {len(objs) + 1} /Root {catalog} 0 R /Info {info} 0 R >>\n"
+              f"startxref\n{xref}\n%%EOF\n".encode())
+    data = buf.getvalue()
+    if hasattr(out, "write"):
+        out.write(data)
+    else:
+        Path(out).write_bytes(data)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("deck", help="Deck Log code (e.g. 3VBY9) or view URL")
-    ap.add_argument("-o", "--output", help="output .docx (default: <code>_<title>.docx)")
+    ap.add_argument("-o", "--output", help="output .docx or .pdf (default: <code>_<title>.docx)")
+    ap.add_argument("--pdf", action="store_true", help="write a PDF instead of a .docx")
     ap.add_argument("--sections", default="main,g,ride",
                     help="which lists to include: main,g,ride (default: all)")
     ap.add_argument("--cache", default="card_images", help="image cache folder")
@@ -170,14 +259,19 @@ def main():
             if w > h:
                 rotated += 1
             print(f"  {c['num']}x {c['card_number']}  {c['name']}" + ("  (rotated)" if w > h else ""))
-            data = png.getvalue()
-            images.extend(io.BytesIO(data) for _ in range(c["num"]))
+            images.append((raw, png.getvalue(), c["num"]))
 
     safe_title = re.sub(r'[\\/:*?"<>|]+', "_", deck.get("title") or "deck")
-    out = Path(args.output or f"{code}_{safe_title}.docx")
-    build_docx(images, out, deck.get("title") or code)
-    pages = (len(images) + COLS * 3 - 1) // (COLS * 3)
-    print(f"\nWrote {out.resolve()}: {len(images)} cards on {pages} A4 pages "
+    pdf = args.pdf or (args.output or "").lower().endswith(".pdf")
+    out = Path(args.output or f"{code}_{safe_title}.{'pdf' if pdf else 'docx'}")
+    if pdf:
+        build_pdf([raw for raw, _, n in images for _ in range(n)], out, deck.get("title") or code)
+    else:
+        build_docx([io.BytesIO(data) for _, data, n in images for _ in range(n)],
+                   out, deck.get("title") or code)
+    total = sum(n for _, _, n in images)
+    pages = (total + COLS * 3 - 1) // (COLS * 3)
+    print(f"\nWrote {out.resolve()}: {total} cards on {pages} A4 pages "
           f"({rotated} landscape image(s) rotated).")
 
 
