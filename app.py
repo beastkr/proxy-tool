@@ -14,7 +14,7 @@ import threading
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import tool
 
@@ -109,9 +109,10 @@ class Handler(BaseHTTPRequestHandler):
         self._send(status, json.dumps(obj).encode(), "application/json")
 
     def do_GET(self):
-        if self.path in ("/", "/index.html"):
+        path = urlsplit(self.path).path
+        if path == "/":
             return self._send(200, UI.read_bytes(), "text/html; charset=utf-8")
-        m = re.match(r"^/img/(\d+)/(.+)$", self.path)
+        m = re.match(r"^/img/(\d+)/(.+)$", path)
         if m:
             try:
                 raw = tool.get_image(base_for(m.group(1)), safe_img_path(m.group(2)), CACHE)
@@ -119,7 +120,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(404, str(e).encode(), "text/plain")
             ctype = "image/jpeg" if raw[:2] == b"\xff\xd8" else "image/png"
             return self._send(200, raw, ctype, {"Cache-Control": "max-age=86400"})
-        self._send(404, b"not found", "text/plain")
+        # Any other page (old links, typos, /index.html, /api/* opened in a browser)
+        # sends the visitor back to the home page.
+        self._send(302, b"", "text/plain", {"Location": "/"})
 
     def do_POST(self):
         try:
