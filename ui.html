@@ -23,9 +23,13 @@
   .brand { font-weight: 700; letter-spacing: .2px; white-space: nowrap; }
   .brand span { color: var(--accent); }
   form.load { display: flex; gap: 8px; flex: 1; max-width: 620px; }
-  form.load input { flex: 1; background: var(--bg); border: 1px solid var(--line); border-radius: 8px;
+  form.load input { flex: 1; min-width: 0; width: 0; background: var(--bg); border: 1px solid var(--line); border-radius: 8px;
     padding: 9px 12px; outline: none; }
   form.load input:focus { border-color: var(--accent); }
+  .region { display: inline-flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; flex: none; }
+  .region button { border: 0; background: var(--bg); color: var(--muted); padding: 0 12px; cursor: pointer; font-weight: 600; }
+  .region button + button { border-left: 1px solid var(--line); }
+  .region button[aria-pressed="true"] { background: var(--panel-2); color: var(--accent); }
   .btn { border: 1px solid var(--line); background: var(--panel-2); border-radius: 8px; padding: 9px 16px;
     cursor: pointer; white-space: nowrap; }
   .btn:hover:not(:disabled) { border-color: var(--muted); }
@@ -124,7 +128,6 @@
   @media (max-width: 640px) {
     header.top { flex-wrap: wrap; gap: 10px; padding: 12px 14px; }
     form.load { flex-basis: 100%; max-width: none; }
-    form.load input { min-width: 0; }
     main { padding: 14px; gap: 16px; }
     aside { padding: 14px; }
     .deck-head h1 { font-size: 19px; }
@@ -146,7 +149,11 @@
 <header class="top">
   <div class="brand">Deck Log <span>Proxy</span></div>
   <form class="load" id="loadForm">
-    <input id="deckInput" placeholder="Deck code or URL, e.g. 3VBY9 or https://decklog-en.bushiroad.com/view/3VBY9" autocomplete="off">
+    <div class="region" role="group" aria-label="Deck Log site">
+      <button type="button" data-region="en" aria-pressed="true" title="decklog-en.bushiroad.com">EN</button>
+      <button type="button" data-region="jp" aria-pressed="false" title="decklog.bushiroad.com">JP</button>
+    </div>
+    <input id="deckInput" placeholder="Deck code or Deck Log URL (EN or JP), e.g. 3VBY9" autocomplete="off">
     <button class="btn primary" id="loadBtn" type="submit">Load deck</button>
   </form>
 </header>
@@ -154,7 +161,7 @@
 <main id="app">
   <div class="empty">
     <h2>Print proxies from a Bushiroad Deck Log deck</h2>
-    Paste a deck code or link above. Cards are laid out 3 × 3 on A4 at 5.9 × 8.6 cm, as PDF or Word.
+    Paste a deck code or link above. Choose EN or JP for a bare code; links from either site are detected. Cards are laid out 3 × 3 on A4 at 5.9 × 8.6 cm, as PDF or Word.
   </div>
 </main>
 
@@ -164,8 +171,18 @@ const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt
 const PER_PAGE = 9;
 let deck = null;      // from /api/deck
 let state = {};       // sectionId -> { on: bool, qty: [n...] }
+let region = localStorage.getItem("region") === "jp" ? "jp" : "en";  // site for a bare code
 
-const imgUrl = c => `/img/${deck.game_title_id}/${c.img}`;
+function setRegion(r) {
+  region = r;
+  localStorage.setItem("region", r);
+  document.querySelectorAll("[data-region]").forEach(b => b.setAttribute("aria-pressed", b.dataset.region === r));
+}
+// A pasted Deck Log link decides the site by itself.
+const regionFromUrl = v => /decklog-en\.bushiroad\.com/i.test(v) ? "en"
+  : /decklog\.bushiroad\.com/i.test(v) ? "jp" : null;
+
+const imgUrl = c => `/img/${deck.region}/${deck.game_title_id}/${c.img}`;
 const imgTag = c => `<img loading="lazy" src="${imgUrl(c)}" class="${c.landscape ? "rot" : ""}" alt="">`;
 
 function selected() {
@@ -183,12 +200,13 @@ async function loadDeck(value) {
   btn.disabled = true; btn.innerHTML = '<span class="spinner"></span>Loading';
   try {
     const r = await fetch("/api/deck", { method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ deck: value }) });
+      body: JSON.stringify({ deck: value, region }) });
     const data = await r.json();
     if (!r.ok) throw new Error(data.error || "Failed to load deck");
     deck = data;
     state = Object.fromEntries(deck.sections.map(s => [s.id, { on: true, qty: s.cards.map(c => c.num) }]));
     localStorage.setItem("lastDeck", value);
+    setRegion(deck.region);
     render();
   } catch (e) {
     $("#app").innerHTML = `<div class="empty"><div class="error">${esc(e.message)}</div>Check the deck code and try again.</div>`;
@@ -219,11 +237,12 @@ function render() {
       </div><div class="grid">${cards}</div></section>`;
   }).join("");
 
-  const link = `https://decklog-en.bushiroad.com/view/${encodeURIComponent(deck.code)}`;
+  const link = deck.url;
   $("#app").innerHTML = `
     <div>
       <div class="deck-head"><h1>${esc(deck.title)}</h1>
         <div class="tags"><span class="tag"><a href="${link}" target="_blank" rel="noopener">${esc(deck.code)} ↗</a></span>
+          <span class="tag">${deck.region.toUpperCase()}</span>
           ${deck.params.map(p => `<span class="tag">${esc(p)}</span>`).join("")}</div></div>
       ${secs}
     </div>
@@ -279,7 +298,7 @@ async function build(format) {
   try {
     const items = selected().map(s => ({ img: s.card.img, num: s.num }));
     const r = await fetch("/api/build", { method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ format, code: deck.code, title: deck.title, game_title_id: deck.game_title_id, items }) });
+      body: JSON.stringify({ format, region: deck.region, code: deck.code, title: deck.title, game_title_id: deck.game_title_id, items }) });
     if (!r.ok) throw new Error((await r.json()).error || "Build failed");
     const blob = await r.blob();
     const cd = r.headers.get("Content-Disposition") || "";
@@ -305,6 +324,11 @@ function toast(msg) {
   document.body.appendChild(t); setTimeout(() => t.remove(), 3000);
 }
 
+$("#deckInput").addEventListener("input", e => {
+  const r = regionFromUrl(e.target.value);
+  if (r) setRegion(r);
+});
+
 $("#loadForm").addEventListener("submit", e => {
   e.preventDefault();
   const v = $("#deckInput").value.trim();
@@ -312,6 +336,8 @@ $("#loadForm").addEventListener("submit", e => {
 });
 
 document.addEventListener("click", e => {
+  const rb = e.target.closest("[data-region]");
+  if (rb) return setRegion(rb.dataset.region);
   const qb = e.target.closest(".qty button");
   if (qb) {
     const card = qb.closest(".card");
@@ -338,6 +364,7 @@ document.addEventListener("change", e => {
 
 const last = localStorage.getItem("lastDeck");
 if (last) $("#deckInput").value = last;
+setRegion(region);
 </script>
 </body>
 </html>

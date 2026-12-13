@@ -34,19 +34,16 @@ def safe_img_path(p: str) -> str:
     return p
 
 
-def base_for(game_id) -> str:
-    base = tool.IMAGE_BASE.get(int(game_id))
-    if not base:
-        raise ValueError(f"Unsupported game_title_id {game_id}")
-    return base
+def region_of(value) -> str:
+    return "jp" if value == "jp" else "en"
 
 
-def deck_summary(code: str) -> dict:
+def deck_summary(region: str, code: str) -> dict:
     try:
-        deck = tool.fetch_deck(code)
+        deck = tool.fetch_deck(code, region)
     except SystemExit as e:  # tool.fetch_deck exits on a missing deck
         raise ValueError(str(e))
-    base_for(deck.get("game_title_id"))
+    tool.image_base(region, deck.get("game_title_id"))
     sections = []
     for name, key, label in (("main", "list", "Main deck"),
                              ("ride", "p_list", "Ride deck"),
@@ -68,6 +65,8 @@ def deck_summary(code: str) -> dict:
             } for c in cards],
         })
     return {
+        "region": region,
+        "url": f"{tool.SITES[region]}view/{deck.get('deck_id') or code}",
         "code": deck.get("deck_id") or code,
         "title": deck.get("title") or code,
         "game_title_id": deck.get("game_title_id"),
@@ -77,14 +76,15 @@ def deck_summary(code: str) -> dict:
 
 
 def build(payload: dict) -> tuple[bytes, str, str]:
-    base = base_for(payload.get("game_title_id"))
+    region = region_of(payload.get("region"))
+    base = tool.image_base(region, payload.get("game_title_id"))
     fmt = "pdf" if payload.get("format") == "pdf" else "docx"
     items = payload.get("items") or []
     cards = []  # (raw image bytes, copies)
     for it in items:
         n = min(int(it.get("num", 0)), 60)
         if n > 0:
-            cards.append((tool.get_image(base, safe_img_path(it.get("img")), CACHE), n))
+            cards.append((tool.get_image(base, safe_img_path(it.get("img")), CACHE, region), n))
     if not cards:
         raise ValueError("No cards selected.")
     title = str(payload.get("title") or payload.get("code") or "deck")
@@ -118,10 +118,12 @@ class Handler(BaseHTTPRequestHandler):
         path = urlsplit(self.path).path
         if path == "/":
             return self._send(200, UI.read_bytes(), "text/html; charset=utf-8")
-        m = re.match(r"^/img/(\d+)/(.+)$", path)
+        m = re.match(r"^/img/(en|jp)/(\d+)/(.+)$", path)
         if m:
+            region = m.group(1)
             try:
-                raw = tool.get_image(base_for(m.group(1)), safe_img_path(m.group(2)), CACHE)
+                raw = tool.get_image(tool.image_base(region, m.group(2)),
+                                     safe_img_path(m.group(3)), CACHE, region)
             except Exception as e:
                 return self._send(404, str(e).encode(), "text/plain")
             ctype = "image/jpeg" if raw[:2] == b"\xff\xd8" else "image/png"
@@ -135,7 +137,9 @@ class Handler(BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length") or 0)
             payload = json.loads(self.rfile.read(length) or b"{}")
             if self.path == "/api/deck":
-                return self._json(200, deck_summary(tool.deck_code(str(payload.get("deck", "")))))
+                region, code = tool.deck_code(str(payload.get("deck", "")),
+                                              region_of(payload.get("region")))
+                return self._json(200, deck_summary(region, code))
             if self.path == "/api/build":
                 data, name, ctype = build(payload)
                 return self._send(200, data, ctype,

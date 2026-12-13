@@ -7,6 +7,8 @@ Usage:
     python tool.py https://decklog-en.bushiroad.com/view/3VBY9 -o deck.docx
     python tool.py 3VBY9 --sections main,ride   # skip the G deck
     python tool.py 3VBY9 --pdf                  # PDF instead of .docx
+    python tool.py https://decklog.bushiroad.com/view/3VBY9   # Japanese Deck Log
+    python tool.py 3VBY9 --jp                   # same, bare code
 
 Needs: pip install requests pillow python-docx
 """
@@ -25,16 +27,38 @@ from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Cm, Pt
 
-SITE = "https://decklog-en.bushiroad.com/"
-API = SITE + "system/app/api/view/{code}"
-# From the site's /conf/const.js: game_title_id -> card image base URL
+# English and Japanese Deck Log are separate sites: the same deck code can be a
+# different deck on each, and game_title_id means different games on each.
+SITES = {
+    "en": "https://decklog-en.bushiroad.com/",
+    "jp": "https://decklog.bushiroad.com/",
+}
+API = "system/app/api/view/{code}"
+# From each site's /conf/const.js: game_title_id -> card image base URL
 IMAGE_BASE = {
-    1: "https://en.cf-vanguard.com/wordpress/wp-content/images/cardlist/",            # Vanguard
-    2: "https://en.ws-tcg.com/wordpress/wp-content/images/cardimages/",               # Weiss Schwarz
-    6: "https://en.shadowverse-evolve.com/wordpress/wp-content/images/cardlist/",     # Shadowverse: Evolve
-    7: "https://en.godzilla-cardgame.com/wordpress/wp-content/images/cardlist/",      # Godzilla
-    8: "https://en.hololive-official-cardgame.com/wp-content/images/cardlist/",       # hololive
-    9: "https://en.palworld-official-cardgame.com/wordpress/wp-content/images/cardlist/",  # Palworld
+    "en": {
+        1: "https://en.cf-vanguard.com/wordpress/wp-content/images/cardlist/",            # Vanguard
+        2: "https://en.ws-tcg.com/wordpress/wp-content/images/cardimages/",               # Weiss Schwarz
+        6: "https://en.shadowverse-evolve.com/wordpress/wp-content/images/cardlist/",     # Shadowverse: Evolve
+        7: "https://en.godzilla-cardgame.com/wordpress/wp-content/images/cardlist/",      # Godzilla
+        8: "https://en.hololive-official-cardgame.com/wp-content/images/cardlist/",       # hololive
+        9: "https://en.palworld-official-cardgame.com/wordpress/wp-content/images/cardlist/",  # Palworld
+    },
+    "jp": {
+        1: "https://cf-vanguard.com/wordpress/wp-content/images/cardlist/",               # ヴァンガード
+        2: "https://ws-tcg.com/wordpress/wp-content/images/cardlist/",                    # ヴァイスシュヴァルツ
+        3: "https://fc-buddyfight.com/wordpress/wp-content/images/card/",                 # バディファイト
+        5: "https://rebirth-fy.com/wordpress/wp-content/images/cardlist/",                # Reバース
+        6: "https://shadowverse-evolve.com/wordpress/wp-content/images/cardlist/",        # Shadowverse EVOLVE
+        7: "https://ws-blau.com/wordpress/wp-content/images/cardlist/",                   # ヴァイスシュヴァルツブラウ
+        8: "https://dreamorder.com/wordpress/wp-content/images/cardlist/",                # ドリームオーダー
+        9: "https://hololive-official-cardgame.com/wp-content/images/cardlist/",          # hololive
+        10: "https://5hanayome-cardgame.com/wordpress/wp-content/images/cardlist/",       # 五等分の花嫁
+        11: "https://llofficial-cardgame.com/wordpress/wp-content/images/cardlist/",      # ラブライブ！
+        12: "https://ws-rose.com/wordpress/wp-content/images/cardlist/",                  # ヴァイスシュヴァルツロゼ
+        13: "https://godzilla-cardgame.com/wordpress/wp-content/images/cardlist/",        # GODZILLA
+        14: "https://palworld-official-cardgame.com/wordpress/wp-content/images/cardlist/",  # パルワールド
+    },
 }
 SECTIONS = {"main": "list", "g": "sub_list", "ride": "p_list"}
 
@@ -43,33 +67,48 @@ COLS = 3
 PAGE_W, PAGE_H = Cm(21.0), Cm(29.7)
 MARGIN = Cm(1.0)
 
-HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                  "(KHTML, like Gecko) Chrome/131.0 Safari/537.36",
-    "Referer": SITE,
-    "Origin": SITE.rstrip("/"),
-}
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/131.0 Safari/537.36")
 
 
-def deck_code(arg: str) -> str:
+def headers(region: str) -> dict:
+    site = SITES[region]
+    return {"User-Agent": UA, "Referer": site, "Origin": site.rstrip("/")}
+
+
+def deck_code(arg: str, region: str = "en") -> tuple[str, str]:
+    """Return (region, code). A Deck Log URL decides the region itself;
+    a bare code uses the given default."""
+    arg = arg.strip()
+    m = re.search(r"decklog(-en)?\.bushiroad\.com/.*?view/([A-Za-z0-9]+)", arg)
+    if m:
+        return ("en" if m.group(1) else "jp"), m.group(2)
     m = re.search(r"/view/([A-Za-z0-9]+)", arg)
-    return m.group(1) if m else arg.strip()
+    return region, (m.group(1) if m else arg)
 
 
-def fetch_deck(code: str) -> dict:
-    r = requests.post(API.format(code=code), json={}, headers=HEADERS, timeout=30)
+def image_base(region: str, game_id) -> str:
+    base = IMAGE_BASE.get(region, {}).get(int(game_id or 0))
+    if not base:
+        raise ValueError(f"Unsupported game_title_id {game_id} on the {region.upper()} site")
+    return base
+
+
+def fetch_deck(code: str, region: str = "en") -> dict:
+    r = requests.post(SITES[region] + API.format(code=code), json={}, headers=headers(region), timeout=30)
     r.raise_for_status()
     data = r.json()
     if not isinstance(data, dict) or "list" not in data:
-        sys.exit(f"Deck {code} not found or unexpected response.")
+        sys.exit(f"Deck {code} not found on the {region.upper()} Deck Log.")
     return data
 
 
-def get_image(base: str, img_path: str, cache: Path) -> bytes:
-    local = cache / img_path
+def get_image(base: str, img_path: str, cache: Path, region: str = "en") -> bytes:
+    # EN and JP can share an image path but not the picture (card text language).
+    local = cache / region / img_path
     if local.exists():
         return local.read_bytes()
-    r = requests.get(base + img_path, headers=HEADERS, timeout=30)
+    r = requests.get(base + img_path, headers=headers(region), timeout=30)
     r.raise_for_status()
     local.parent.mkdir(parents=True, exist_ok=True)
     local.write_bytes(r.content)
@@ -230,7 +269,9 @@ def build_pdf(images: list, out, title: str):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("deck", help="Deck Log code (e.g. 3VBY9) or view URL")
+    ap.add_argument("deck", help="Deck Log code (e.g. 3VBY9) or view URL (EN or JP site)")
+    ap.add_argument("--jp", action="store_true",
+                    help="a bare code is from the Japanese Deck Log (URLs are detected)")
     ap.add_argument("-o", "--output", help="output .docx or .pdf (default: <code>_<title>.docx)")
     ap.add_argument("--pdf", action="store_true", help="write a PDF instead of a .docx")
     ap.add_argument("--sections", default="main,g,ride",
@@ -238,11 +279,12 @@ def main():
     ap.add_argument("--cache", default="card_images", help="image cache folder")
     args = ap.parse_args()
 
-    code = deck_code(args.deck)
-    deck = fetch_deck(code)
-    base = IMAGE_BASE.get(deck.get("game_title_id"))
-    if not base:
-        sys.exit(f"Unknown game_title_id {deck.get('game_title_id')}")
+    region, code = deck_code(args.deck, "jp" if args.jp else "en")
+    deck = fetch_deck(code, region)
+    try:
+        base = image_base(region, deck.get("game_title_id"))
+    except ValueError as e:
+        sys.exit(str(e))
     cache = Path(args.cache)
 
     images, rotated = [], 0
@@ -253,7 +295,7 @@ def main():
         cards = deck.get(key) or []
         print(f"[{name}] {sum(c['num'] for c in cards)} cards")
         for c in cards:
-            raw = get_image(base, c["img"], cache)
+            raw = get_image(base, c["img"], cache, region)
             png = portrait_png(raw)
             w, h = Image.open(io.BytesIO(raw)).size
             if w > h:
