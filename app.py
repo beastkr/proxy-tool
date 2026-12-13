@@ -34,6 +34,55 @@ def safe_img_path(p: str) -> str:
     return p
 
 
+# game_title_id -> game, per site (the two sites number games differently).
+GAMES = {
+    "en": {1: "VG", 2: "WS", 6: "SVE", 7: "GCG", 8: "HOCG", 9: "POCG"},
+    "jp": {1: "VG", 2: "WS", 3: "BF", 5: "RE", 6: "SVE", 7: "BLAU", 8: "PDO", 9: "HOCG",
+           10: "GYC", 11: "LLC", 12: "WSR", 13: "GCG", 14: "POCG"},
+}
+# Section names and order as each game's Deck Log view shows them:
+# (API list key, English site label, Japanese site label).
+SECTIONS = {
+    "VG":   [("list", "Deck", "デッキ"), ("p_list", "Ride Deck", "ライドデッキ"),
+             ("sub_list", "G-Deck", "Gデッキ")],
+    "WS":   [("list", "Deck", "デッキ")],
+    "BLAU": [("list", "Deck", "デッキ")],
+    "WSR":  [("list", "Deck", "デッキ")],
+    "BF":   [("list", "Deck", "デッキ"), ("sub_list", "Lost Deck", "ロストデッキ")],
+    "RE":   [("list", "Deck", "デッキ"), ("sub_list", "Partner", "パートナー")],
+    "SVE":  [("p_list", "Leader Card", "リーダーカード"), ("list", "Main Deck", "メインデッキ"),
+             ("sub_list", "Evolve Deck", "エボルヴデッキ")],
+    "PDO":  [("list", "Main Deck", "メインデッキ"), ("p_list", "Order Deck", "オーダーデッキ")],
+    "HOCG": [("p_list", "Oshi", "推しホロメン"), ("list", "Main Deck", "メインデッキ"),
+             ("sub_list", "Cheer Deck", "エールデッキ")],
+    "GYC":  [("list", "Main Deck", "メインデッキ"), ("sub_list", "E Deck", "Eデッキ")],
+    "LLC":  [("list", "Main Deck", "メインデッキ"), ("sub_list", "Energy Deck", "エネルギーデッキ")],
+    "GCG":  [("p_list", "Monster Deck", "怪獣デッキ"), ("list", "Main Deck", "メインデッキ")],
+    "POCG": [("list", "Main Deck", "メインデッキ")],
+}
+# Anything a game's table leaves out still gets shown, under a plain name.
+FALLBACK = [("list", "Main Deck", "メインデッキ"), ("p_list", "Sub Deck", "サブデッキ"),
+            ("sub_list", "Extra Deck", "エクストラデッキ")]
+# Vanguard's sub deck is a 必殺技 deck for these nations / clans (site's const.js).
+VG_SPECIAL_SUB = {"イナズマイレブン"}
+
+
+def section_layout(region: str, deck: dict) -> list[tuple[str, str]]:
+    """[(API list key, label)] in the order the Deck Log site shows them."""
+    game = GAMES[region].get(int(deck.get("game_title_id") or 0))
+    rows = SECTIONS.get(game, [])
+    keys = {k for k, _, _ in rows}
+    rows = rows + [r for r in FALLBACK if r[0] not in keys]
+    out = []
+    for key, en, jp in rows:
+        label = jp if region == "jp" else en
+        if (game == "VG" and key == "sub_list" and deck.get("deck_param1") in ("D", "P")
+                and deck.get("deck_param2") in VG_SPECIAL_SUB):
+            label = "必殺技デッキ" if region == "jp" else "Special Move Deck"
+        out.append((key, label))
+    return out
+
+
 def region_of(value) -> str:
     return "jp" if value == "jp" else "en"
 
@@ -45,14 +94,12 @@ def deck_summary(region: str, code: str) -> dict:
         raise ValueError(str(e))
     tool.image_base(region, deck.get("game_title_id"))
     sections = []
-    for name, key, label in (("main", "list", "Main deck"),
-                             ("ride", "p_list", "Ride deck"),
-                             ("g", "sub_list", "G deck")):
+    for key, label in section_layout(region, deck):
         cards = deck.get(key) or []
         if not cards:
             continue
         sections.append({
-            "id": name,
+            "id": key,
             "label": label,
             "cards": [{
                 "card_number": c.get("card_number"),
