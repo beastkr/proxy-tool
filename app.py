@@ -8,6 +8,7 @@ Uses only the standard library on top of tool.py's own dependencies.
 import argparse
 import io
 import json
+import os
 import re
 import threading
 import webbrowser
@@ -138,12 +139,14 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--port", type=int, default=8765)
-    ap.add_argument("--no-browser", action="store_true")
+    hosted = "PORT" in os.environ  # Render and similar hosts set PORT
+    ap.add_argument("--port", type=int, default=int(os.environ.get("PORT", 8765)))
+    ap.add_argument("--host", default="0.0.0.0" if hosted else "127.0.0.1")
+    ap.add_argument("--no-browser", action="store_true", default=hosted)
     args = ap.parse_args()
-    srv = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
+    srv = ThreadingHTTPServer((args.host, args.port), Handler)
     url = f"http://127.0.0.1:{args.port}"
-    print(f"Deck Log Proxy UI running at {url}  (Ctrl+C to stop)")
+    print(f"Deck Log Proxy UI running at {url}  (Ctrl+C to stop)", flush=True)
     if not args.no_browser:
         threading.Timer(0.5, webbrowser.open, [url]).start()
     try:
