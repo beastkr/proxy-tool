@@ -1,0 +1,156 @@
+"""Local web UI for tool.py.
+
+    python app.py            # then open http://127.0.0.1:8765
+    python app.py --port 9000 --no-browser
+
+Uses only the standard library on top of tool.py's own dependencies.
+"""
+import argparse
+import io
+import json
+import re
+import threading
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import quote
+
+import tool
+
+ROOT = Path(__file__).resolve().parent
+UI = ROOT / "ui.html"
+CACHE = ROOT / "card_images"
+IMG_PATH = re.compile(r"^[A-Za-z0-9_\-]+(/[A-Za-z0-9_\-.]+)*$")
+
+
+def safe_img_path(p: str) -> str:
+    if not isinstance(p, str) or ".." in p or not IMG_PATH.match(p):
+        raise ValueError(f"bad image path: {p!r}")
+    return p
+
+
+def base_for(game_id) -> str:
+    base = tool.IMAGE_BASE.get(int(game_id))
+    if not base:
+        raise ValueError(f"Unsupported game_title_id {game_id}")
+    return base
+
+
+def deck_summary(code: str) -> dict:
+    try:
+        deck = tool.fetch_deck(code)
+    except SystemExit as e:  # tool.fetch_deck exits on a missing deck
+        raise ValueError(str(e))
+    base_for(deck.get("game_title_id"))
+    sections = []
+    for name, key, label in (("main", "list", "Main deck"),
+                             ("ride", "p_list", "Ride deck"),
+                             ("g", "sub_list", "G deck")):
+        cards = deck.get(key) or []
+        if not cards:
+            continue
+        sections.append({
+            "id": name,
+            "label": label,
+            "cards": [{
+                "card_number": c.get("card_number"),
+                "name": c.get("name"),
+                "num": c.get("num", 1),
+                "img": c.get("img"),
+                "rare": c.get("rare"),
+                "grade": c.get("grade"),
+                "landscape": (c.get("width") or 0) > (c.get("height") or 0),
+            } for c in cards],
+        })
+    return {
+        "code": deck.get("deck_id") or code,
+        "title": deck.get("title") or code,
+        "game_title_id": deck.get("game_title_id"),
+        "params": [p for p in (deck.get("deck_param1"), deck.get("deck_param2")) if p],
+        "sections": sections,
+    }
+
+
+def build(payload: dict) -> tuple[bytes, str]:
+    base = base_for(payload.get("game_title_id"))
+    items = payload.get("items") or []
+    images = []
+    for it in items:
+        n = int(it.get("num", 0))
+        if n <= 0:
+            continue
+        raw = tool.get_image(base, safe_img_path(it.get("img")), CACHE)
+        data = tool.portrait_png(raw).getvalue()
+        images.extend(io.BytesIO(data) for _ in range(min(n, 60)))
+    if not images:
+        raise ValueError("No cards selected.")
+    title = str(payload.get("title") or payload.get("code") or "deck")
+    out = io.BytesIO()
+    tool.build_docx(images, out, title)
+    safe = re.sub(r'[\\/:*?"<>|]+', "_", title)
+    return out.getvalue(), f"{payload.get('code', 'deck')}_{safe}.docx"
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass
+
+    def _send(self, status, body: bytes, ctype, extra=None):
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _json(self, status, obj):
+        self._send(status, json.dumps(obj).encode(), "application/json")
+
+    def do_GET(self):
+        if self.path in ("/", "/index.html"):
+            return self._send(200, UI.read_bytes(), "text/html; charset=utf-8")
+        m = re.match(r"^/img/(\d+)/(.+)$", self.path)
+        if m:
+            try:
+                raw = tool.get_image(base_for(m.group(1)), safe_img_path(m.group(2)), CACHE)
+            except Exception as e:
+                return self._send(404, str(e).encode(), "text/plain")
+            ctype = "image/jpeg" if raw[:2] == b"\xff\xd8" else "image/png"
+            return self._send(200, raw, ctype, {"Cache-Control": "max-age=86400"})
+        self._send(404, b"not found", "text/plain")
+
+    def do_POST(self):
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            payload = json.loads(self.rfile.read(length) or b"{}")
+            if self.path == "/api/deck":
+                return self._json(200, deck_summary(tool.deck_code(str(payload.get("deck", "")))))
+            if self.path == "/api/build":
+                data, name = build(payload)
+                return self._send(200, data,
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    {"Content-Disposition": f"attachment; filename*=UTF-8''{quote(name)}"})
+            self._json(404, {"error": "not found"})
+        except Exception as e:
+            self._json(400, {"error": str(e) or e.__class__.__name__})
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--port", type=int, default=8765)
+    ap.add_argument("--no-browser", action="store_true")
+    args = ap.parse_args()
+    srv = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
+    url = f"http://127.0.0.1:{args.port}"
+    print(f"Deck Log Proxy UI running at {url}  (Ctrl+C to stop)")
+    if not args.no_browser:
+        threading.Timer(0.5, webbrowser.open, [url]).start()
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()
